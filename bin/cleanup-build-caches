@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Remove inactive generated build caches, preserving source and Git storage."""
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from build_cache_policy import CACHE_NAMES, cargo_cache, generated
+
+BUILDERS = {
+    "cargo",
+    "rustc",
+    "rustdoc",
+    "sccache",
+    "node",
+    "npm",
+    "yarn",
+    "pnpm",
+    "uv",
+    "python",
+    "pytest",
+    "go",
+    "cmake",
+    "ninja",
+    "make",
+    "just",
+    "meson",
+}
+STORAGE_SCANNER = Path(
+    "/System/Library/PrivateFrameworks/StorageManagement.framework/PlugIns/StorageManagementService"
+)
+OpenFile = tuple[int, str, str, Path]
+
+
+@dataclass(frozen=True)
+class Cache:
+    path: Path
+    repository: Path | None = None
+
+
+@dataclass(frozen=True)
+class ScanRoot:
+    path: Path
+    preserved: bool = False
+    tagged: bool = False
+
+
+def cleanup_roots(home: Path) -> list[ScanRoot]:
+    roots = [ScanRoot(home / "zoo"), ScanRoot(home / ".codex" / "worktrees")]
+    # Other repositories live directly under home. Do not walk Documents,
+    # session logs, or the rest of the user's hidden application state.
+    roots.extend(
+        ScanRoot(path)
+        for path in home.iterdir()
+        if not path.name.startswith(".")
+        and path.name != "zoo"
+        and (path / ".git").exists()
+    )
+    roots.append(ScanRoot(home / ".cache", tagged=True))
+    cleanup = home / ".codex" / "cleanup"
+    if cleanup.is_dir() and not cleanup.is_symlink():
+        roots.extend(
+            ScanRoot(path, preserved=True)
+            for path in cleanup.glob("*/preserved-build-artifacts")
+        )
+    return roots
+
+
+def report_skip(path: Path, reason: str) -> None:
+    print(f"SKIP {path}: {reason}", flush=True)
+
+
+def discover(roots: list[ScanRoot]) -> tuple[list[Cache], int]:
+    caches: dict[Path, Cache] = {}
+    skipped = 0
+
+    def skip(path: Path, reason: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        report_skip(path, reason)
+
+    def walk(root: Path, *, preserved: bool = False, tagged: bool = False) -> None:
+        if root.is_symlink():
+            skip(root, "symlink root")
+            return
+        if not root.is_dir():
+            return
+        repositories: dict[Path, Path | None] = {root: None}
+        for current, directories, files in os.walk(
+            root, onerror=lambda error: skip(Path(error.filename), str(error))
+        ):
+            directory = Path(current)
+            repository = repositories.get(directory.parent)
+            if ".git" in directories or ".git" in files:
+                repository = directory
+            repositories[directory] = repository
+            for name in list(directories):
+                path = directory / name
+                if name == ".git" or name == "cleanup-submodules":
+                    directories.remove(name)
+                    continue
+                selected = (
+                    cargo_cache(path)
+                    if tagged
+                    else generated(path, preserved=preserved)
+                )
+                if selected:
+                    caches[path] = Cache(path, repository)
+                    directories.remove(name)
+                elif (
+                    path.is_symlink()
+                    or name.startswith(".")
+                    or (tagged and name in CACHE_NAMES)
+                ):
+                    directories.remove(name)
+
+    for root in roots:
+        walk(root.path, preserved=root.preserved, tagged=root.tagged)
+    return sorted(caches.values(), key=lambda cache: str(cache.path)), skipped
+
+
+def parse_open_files(output: bytes) -> tuple[list[OpenFile], set[OpenFile]]:
+    files: list[OpenFile] = []
+    traversals: set[OpenFile] = set()
+    scanners: set[int] = set()
+    pid, command, descriptor, access, kind = 0, "", "", "", ""
+    for field in output.split(b"\0"):
+        field = field.lstrip(b"\n")
+        if not field:
+            continue
+        code, value = chr(field[0]), os.fsdecode(field[1:])
+        if code == "p":
+            pid = int(value)
+        elif code == "c":
+            command = value
+        elif code == "f":
+            descriptor, access, kind = value, "", ""
+        elif code == "a":
+            access = value
+        elif code == "t":
+            kind = value
+        elif code == "n" and value.startswith("/") and pid != os.getpid():
+            path = Path(value.removesuffix(" (deleted)"))
+            opened = (pid, command, descriptor, path)
+            files.append(opened)
+            if (
+                command == "StorageManagementService"
+                and descriptor == "txt"
+                and path == STORAGE_SCANNER
+            ):
+                scanners.add(pid)
+            if descriptor == "cwd" or (
+                descriptor.isdecimal() and access == "r" and kind == "DIR"
+            ):
+                traversals.add(opened)
+    # The macOS storage scanner chdirs while counting files. Its traversal is
+    # not a build user. Require its system executable, and keep writes, regular
+    # file reads, and executable mappings protected even for that process.
+    return files, {opened for opened in traversals if opened[0] in scanners}
+
+
+class OpenFiles:
+    def __init__(self) -> None:
+        self.checked = 0.0
+        self.files: list[OpenFile] = []
+        self.scanner_traversals: set[OpenFile] = set()
+        self.error: str | None = None
+
+    def refresh(self) -> None:
+        if self.error is not None:
+            raise OSError(self.error)
+        if time.monotonic() - self.checked < 2:
+            return
+        try:
+            result = subprocess.run(
+                [
+                    "lsof",
+                    "-n",
+                    "-P",
+                    "+c",
+                    "0",
+                    "-a",
+                    "-u",
+                    str(os.getuid()),
+                    "-F0pcfatn",
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            self.error = f"could not inspect open files: {error}"
+            raise OSError(self.error) from error
+        if result.returncode not in (0, 1) or (result.returncode and not result.stdout):
+            self.error = "could not inspect open files with lsof"
+            raise OSError(self.error)
+        self.files, self.scanner_traversals = parse_open_files(result.stdout)
+        self.checked = time.monotonic()
+
+    def busy(self, cache: Cache) -> str | None:
+        self.refresh()
+        for pid, command, descriptor, path in self.files:
+            if (pid, command, descriptor, path) in self.scanner_traversals:
+                continue
+            if path == cache.path or cache.path in path.parents:
+                return f"in use by {command} (PID {pid})"
+            builder = (
+                command.lower().split(".", 1)[0].split("-", 1)[0].rstrip("0123456789")
+                in BUILDERS
+            )
+            if (
+                builder
+                and descriptor == "cwd"
+                and cache.repository is not None
+                and (path == cache.repository or cache.repository in path.parents)
+            ):
+                return f"builder {command} (PID {pid}) is using {cache.repository}"
+        return None
+
+
+def inspect(cache: Cache) -> tuple[int, tuple[int, int]]:
+    root = cache.path
+    if root.is_symlink():
+        raise OSError("symlink root")
+    if root.is_mount():
+        raise OSError("mounted filesystem root")
+    identity = root.stat()
+    if not stat.S_ISDIR(identity.st_mode):
+        raise OSError("not a directory")
+    if cache.repository is not None:
+        relative = str(root.relative_to(cache.repository))
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
+        tracked = subprocess.run(
+            ["git", "-C", str(cache.repository), "ls-files", "-z", "--", relative],
+            env=env,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        if tracked.stdout:
+            raise OSError("contains tracked source files")
+        # Tool caches can ignore their contents without ignoring the directory.
+        unignored = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cache.repository),
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                relative,
+            ],
+            env=env,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        if unignored.stdout:
+            raise OSError("contains files not ignored by its repository")
+    size = 0
+    hardlinks: set[tuple[int, int]] = set()
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for current, directories, files in os.walk(root, onerror=fail):
+        if ".git" in directories or ".git" in files:
+            raise OSError("contains nested Git source or storage")
+        if (
+            "HEAD" in files
+            and "objects" in directories
+            and ("refs" in directories or "packed-refs" in files)
+        ):
+            raise OSError("contains a bare Git repository")
+        for name in directories + files:
+            path = Path(current) / name
+            info = path.lstat()
+            if info.st_dev != identity.st_dev:
+                raise OSError(f"contains a mounted filesystem: {path}")
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                inode = (info.st_dev, info.st_ino)
+                if inode in hardlinks:
+                    continue
+                hardlinks.add(inode)
+            size += info.st_blocks * 512
+    return size, (identity.st_dev, identity.st_ino)
+
+
+def human_size(size: int) -> str:
+    return f"{size / (1024**3):.2f} GiB"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Show caches without deleting anything"
+    )
+    parser.add_argument(
+        "--exclude",
+        type=Path,
+        action="append",
+        default=[],
+        help="Keep this path and any enclosing cache; repeat for multiple holds",
+    )
+    args = parser.parse_args()
+    excluded: set[Path] = set()
+    for value in args.exclude:
+        # A held symlink protects both its containing cache and its target.
+        expanded = value.expanduser()
+        excluded.add(Path(os.path.abspath(expanded)))
+        excluded.add(expanded.resolve())
+    opened = OpenFiles()
+    roots = cleanup_roots(Path.home().resolve())
+    caches, skipped = discover(roots)
+    removed, total = 0, 0
+    for cache in caches:
+        if any(
+            cache.path.is_relative_to(path) or path.is_relative_to(cache.path)
+            for path in excluded
+        ):
+            skipped += 1
+            report_skip(cache.path, "held by --exclude")
+            continue
+        try:
+            reason = opened.busy(cache)
+            if reason:
+                raise OSError(reason)
+            size, identity = inspect(cache)
+            # Large caches can take time to inspect; refresh process activity
+            # before removal, and refuse a directory replaced during the scan.
+            reason = opened.busy(cache)
+            if reason:
+                raise OSError(reason)
+            current = cache.path.lstat()
+            if cache.path.is_symlink() or (current.st_dev, current.st_ino) != identity:
+                raise OSError("directory changed during inspection")
+            if not args.dry_run:
+                shutil.rmtree(cache.path)
+            removed += 1
+            total += size
+            verb = "WOULD REMOVE" if args.dry_run else "REMOVED"
+            print(f"{verb} {cache.path} ({human_size(size)})", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            skipped += 1
+            report_skip(cache.path, str(error))
+    verb = "Would remove" if args.dry_run else "Removed"
+    print(
+        f"{verb} {removed} build caches ({human_size(total)} allocated); skipped {skipped}."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
